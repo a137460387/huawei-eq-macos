@@ -151,8 +151,10 @@ struct HuaweiEQApp: App {
     @StateObject private var model = EQModel()
 
     var body: some Scene {
-        MenuBarExtra("HuaweiEQ", systemImage: "slider.horizontal.3") {
+        MenuBarExtra {
             EQPanel(model: model)
+        } label: {
+            Text("EQ")
         }
         .menuBarExtraStyle(.window)
     }
