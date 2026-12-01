@@ -20,6 +20,62 @@
 static const char* kHuaweiEQ_UID = "HuaweiEQDevice_UID";
 static const float kBandFreqs[10] = {32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
 
+// UI <-> daemon 控制通道。UI 通过 CFMessagePort 发来 10 段增益 + bypass，daemon 实时应用到 EQ。
+static NSString* const kControlPortName = @"com.a137460387.huawei-eq.control";
+
+// 线上协议：固定 41 字节。gain 单位 dB，bypass=1 时整体旁路（EQ 不改变声音）。
+typedef struct __attribute__((packed)) {
+    float   gain[10];
+    uint8_t bypass;
+} EQControlMsg;
+
+// EQ 实例提升为 file-scope，供控制消息回调访问。只在 main queue 上读写。
+static AVAudioUnitEQ* gEQ = nil;
+
+// 配置文件路径：~/Library/Application Support/HuaweiEQ/config.json
+static NSString* ConfigPath(void) {
+    NSArray* dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString* base = [dirs.firstObject stringByAppendingPathComponent:@"HuaweiEQ"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:base withIntermediateDirectories:YES attributes:nil error:nil];
+    return [base stringByAppendingPathComponent:@"config.json"];
+}
+
+// 把一组增益 + bypass 应用到 EQ。必须在 main queue 调用。
+static void ApplyGains(const float gain[10], uint8_t bypass) {
+    if (gEQ == nil) return;
+    for (int i = 0; i < 10; i++) {
+        AVAudioUnitEQFilterParameters* b = gEQ.bands[i];
+        b.gain = gain[i];
+        b.bypass = bypass ? YES : NO;
+    }
+}
+
+// 从 config.json 读初始增益；缺省/失败时填 Flat(全 0)。
+static void LoadConfig(float gain[10], uint8_t* bypass) {
+    for (int i = 0; i < 10; i++) gain[i] = 0.0f;
+    *bypass = 0;
+    NSData* data = [NSData dataWithContentsOfFile:ConfigPath()];
+    if (!data) return;
+    NSDictionary* json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![json isKindOfClass:[NSDictionary class]]) return;
+    NSArray* g = json[@"gains"];
+    if ([g isKindOfClass:[NSArray class]] && g.count == 10) {
+        for (int i = 0; i < 10; i++) gain[i] = [g[i] floatValue];
+    }
+    if ([json[@"bypass"] isKindOfClass:[NSNumber class]]) *bypass = [json[@"bypass"] boolValue] ? 1 : 0;
+}
+
+// CFMessagePort 回调：收到 UI 的增益消息，实时应用。daemon 不回写 config（UI 侧负责持久化）。
+static CFDataRef OnControlMessage(CFMessagePortRef port, SInt32 msgid, CFDataRef data, void* info) {
+    (void)port; (void)msgid; (void)info;
+    if (data && CFDataGetLength(data) >= (CFIndex)sizeof(EQControlMsg)) {
+        const EQControlMsg* m = (const EQControlMsg*)CFDataGetBytePtr(data);
+        ApplyGains(m->gain, m->bypass);
+    }
+    return NULL;
+}
+
+
 static AudioObjectID FindDeviceByUID(const char* wantUID) {
     AudioObjectPropertyAddress a = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     UInt32 sz = 0; AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &a, 0, NULL, &sz);
@@ -93,15 +149,17 @@ int main(int argc, char** argv) {
 
         AVAudioPlayerNode* player = [[AVAudioPlayerNode alloc] init];
         AVAudioUnitEQ* eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:10];
-        // 先硬编码一组明显可听的曲线（低频抬升、高频衰减），便于主观与频谱判断 EQ 生效。阶段3 接 UI。
-        float demoGains[10] = {6, 6, 4, 2, 0, 0, -2, -4, -6, -6};
+        gEQ = eq;
+        // 固定频段参数；增益初值从 config.json 读取（无则 Flat）。运行时由 UI 经 CFMessagePort 调整。
+        float initGains[10]; uint8_t initBypass;
+        LoadConfig(initGains, &initBypass);
         for (int i = 0; i < 10; i++) {
             AVAudioUnitEQFilterParameters* b = eq.bands[i];
             b.filterType = AVAudioUnitEQFilterTypeParametric;
             b.frequency = kBandFreqs[i];
             b.bandwidth = 1.0f;
-            b.gain = demoGains[i];
-            b.bypass = NO;
+            b.gain = initGains[i];
+            b.bypass = initBypass ? YES : NO;
         }
         eq.globalGain = 0;
 
@@ -140,17 +198,28 @@ int main(int argc, char** argv) {
 
         if (![captureEngine startAndReturnError:&err]) { fprintf(stderr, "capture engine start failed: %s\n", err.localizedDescription.UTF8String); return 3; }
 
+        // 注册控制端口：接收 UI 实时下发的增益。挂到 main queue，回调里改 eq.bands（见 OnControlMessage）。
+        CFMessagePortRef localPort = CFMessagePortCreateLocal(NULL, (__bridge CFStringRef)kControlPortName, OnControlMessage, NULL, NULL);
+        if (localPort == NULL) {
+            fprintf(stderr, "warning: control port '%s' busy (another daemon running?). Gains fixed to config.\n", kControlPortName.UTF8String);
+        } else {
+            CFMessagePortSetDispatchQueue(localPort, dispatch_get_main_queue());
+            fprintf(stderr, "control port ready: %s\n", kControlPortName.UTF8String);
+        }
+
         fprintf(stderr, "HuaweiEQ daemon running (dual-engine bridge). 10-band EQ active.\n");
         fprintf(stderr, "flow: apps -> HuaweiEQ -> capture -> EQ -> device %u. Ctrl-C to stop.\n", realOut);
-        fprintf(stderr, "band gains(dB): ");
-        for (int i = 0; i < 10; i++) fprintf(stderr, "%.0f@%.0fHz ", demoGains[i], kBandFreqs[i]);
+        fprintf(stderr, "initial band gains(dB): ");
+        for (int i = 0; i < 10; i++) fprintf(stderr, "%.0f@%.0fHz ", gEQ.bands[i].gain, kBandFreqs[i]);
         fprintf(stderr, "\n");
 
         // 周期性打印流量证据（stderr），便于确认音频在流动。
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, 0);
         dispatch_source_set_event_handler(timer, ^{
-            fprintf(stderr, "[stat] tap callbacks=%llu scheduled frames=%llu outputPeak=%.4f\n", tapCount, scheduledFrames, outPeak);
+            fprintf(stderr, "[stat] tap=%llu frames=%llu outPeak=%.4f gains[0,4,9]=%.1f,%.1f,%.1f bypass=%d\n",
+                    tapCount, scheduledFrames, outPeak,
+                    gEQ.bands[0].gain, gEQ.bands[4].gain, gEQ.bands[9].gain, gEQ.bands[0].bypass);
         });
         dispatch_resume(timer);
 
