@@ -15,6 +15,7 @@ A minimal user-space driver.
 
 //	System Includes
 #include <CoreAudio/AudioServerPlugIn.h>
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -151,6 +152,13 @@ static UInt64								gDevice_AnchorHostTime			= 0;
 
 static bool									gStream_Input_IsActive			= true;
 static bool									gStream_Output_IsActive			= true;
+
+//	Loopback ring buffer. Audio written by apps to the output stream (WriteMix) is stored here and
+//	read back out on the input stream (ReadInput) so a separate process can capture and process it.
+//	Indexing follows the sample time modulo the buffer frame size (same technique as BlackHole).
+#define										kNumber_Of_Channels				2
+#define										kRing_Buffer_Frame_Size			65536
+static Float32*								gRingBuffer						= NULL;
 
 static const Float32						kVolume_MinDB					= -96.0;
 static const Float32						kVolume_MaxDB					= 6.0;
@@ -394,6 +402,13 @@ static OSStatus	HuaweiEQ_Initialize(AudioServerPlugInDriverRef inDriver, AudioSe
 	
 	//	store the AudioServerPlugInHostRef
 	gPlugIn_Host = inHost;
+	
+	//	allocate and clear the loopback ring buffer
+	if(gRingBuffer == NULL)
+	{
+		gRingBuffer = (Float32*)calloc(kRing_Buffer_Frame_Size * kNumber_Of_Channels, sizeof(Float32));
+		FailWithAction(gRingBuffer == NULL, theAnswer = kAudioHardwareUnspecifiedError, Done, "HuaweiEQ_Initialize: failed to allocate the ring buffer");
+	}
 	
 	//	initialize the box acquired property from the settings
 	CFPropertyListRef theSettingsData = NULL;
@@ -4180,7 +4195,7 @@ static OSStatus	HuaweiEQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, Audi
 	//	This is called to actuall perform a given operation. For this device, all we need to do is
 	//	clear the buffer for the ReadInput operation.
 	
-	#pragma unused(inClientID, inIOCycleInfo, ioSecondaryBuffer)
+	#pragma unused(inClientID, ioSecondaryBuffer)
 	
 	//	declare the local variables
 	OSStatus theAnswer = 0;
@@ -4190,11 +4205,69 @@ static OSStatus	HuaweiEQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, Audi
 	FailWithAction(inDeviceObjectID != kObjectID_Device, theAnswer = kAudioHardwareBadObjectError, Done, "HuaweiEQ_DoIOOperation: bad device ID");
 	FailWithAction((inStreamObjectID != kObjectID_Stream_Input) && (inStreamObjectID != kObjectID_Stream_Output), theAnswer = kAudioHardwareBadObjectError, Done, "HuaweiEQ_DoIOOperation: bad stream ID");
 
-	//	clear the buffer if this iskAudioServerPlugInIOOperationReadInput
+	//	This is a loopback device. Audio the applications write to the output stream (WriteMix) is
+	//	stored in gRingBuffer and handed back out on the input stream (ReadInput) so a separate
+	//	process can capture it. Indexing follows the IO cycle's sample time modulo the ring buffer
+	//	size, splitting each copy into two parts to handle wrap-around.
+	if(gRingBuffer == NULL)
+	{
+		goto Done;
+	}
+
+	UInt64 mSampleTime = (inOperationID == kAudioServerPlugInIOOperationReadInput) ? inIOCycleInfo->mInputTime.mSampleTime : inIOCycleInfo->mOutputTime.mSampleTime;
+	UInt32 ringBufferFrameLocationStart = mSampleTime % kRing_Buffer_Frame_Size;
+	UInt32 firstPartFrameSize = kRing_Buffer_Frame_Size - ringBufferFrameLocationStart;
+	UInt32 secondPartFrameSize = 0;
+	if(firstPartFrameSize >= inIOBufferFrameSize)
+	{
+		firstPartFrameSize = inIOBufferFrameSize;
+	}
+	else
+	{
+		secondPartFrameSize = inIOBufferFrameSize - firstPartFrameSize;
+	}
+
+	//	Track the most recent output sample time so ReadInput can tell whether any app is currently
+	//	writing audio. If nothing is being written, hand back silence instead of stale samples.
+	static Float64 lastOutputSampleTime = 0;
+	static Boolean isBufferClear = true;
+
+	//	From HuaweiEQ to the capturing application.
 	if(inOperationID == kAudioServerPlugInIOOperationReadInput)
 	{
-		//	we are always dealing with a 2 channel 32 bit float buffer
-		memset(ioMainBuffer, 0, inIOBufferFrameSize * 8);
+		if(lastOutputSampleTime - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime)
+		{
+			//	no fresh audio is being produced: clear the output and the ring buffer once
+			vDSP_vclr(ioMainBuffer, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+			if(!isBufferClear)
+			{
+				vDSP_vclr(gRingBuffer, 1, kRing_Buffer_Frame_Size * kNumber_Of_Channels);
+				isBufferClear = true;
+			}
+		}
+		else
+		{
+			memcpy(ioMainBuffer, gRingBuffer + ringBufferFrameLocationStart * kNumber_Of_Channels, firstPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+			memcpy((Float32*)ioMainBuffer + firstPartFrameSize * kNumber_Of_Channels, gRingBuffer, secondPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+		}
+	}
+
+	//	From the application to HuaweiEQ.
+	if(inOperationID == kAudioServerPlugInIOOperationWriteMix)
+	{
+		//	overload guard: if we missed the deadline, bail rather than corrupt the buffer
+		if(inIOCycleInfo->mCurrentTime.mSampleTime > inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize)
+		{
+			DebugMsg("HuaweiEQ overload error: WriteMix missed the deadline");
+			theAnswer = kAudioHardwareUnspecifiedError;
+			goto Done;
+		}
+
+		memcpy(gRingBuffer + ringBufferFrameLocationStart * kNumber_Of_Channels, ioMainBuffer, firstPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+		memcpy(gRingBuffer, (Float32*)ioMainBuffer + firstPartFrameSize * kNumber_Of_Channels, secondPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+
+		lastOutputSampleTime = inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize;
+		isBufferClear = false;
 	}
 
 Done:

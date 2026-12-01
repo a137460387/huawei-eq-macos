@@ -9,7 +9,7 @@ PLIST       := src/HALPlugin/Info.plist
 CC          := clang
 SDK         := $(shell xcrun --show-sdk-path)
 CFLAGS      := -Wall -Wextra -O2 -fobjc-arc -mmacosx-version-min=10.13 -isysroot $(SDK)
-LDFLAGS     := -bundle -framework CoreFoundation -framework CoreAudio
+LDFLAGS     := -bundle -framework CoreFoundation -framework CoreAudio -framework Accelerate
 
 .PHONY: all clean install uninstall reload
 
