@@ -2132,7 +2132,7 @@ static OSStatus	HuaweiEQ_GetDevicePropertyData(AudioServerPlugInDriverRef inDriv
 		case kAudioObjectPropertyManufacturer:
 			//	This is the human readable name of the maker of the plug-in.
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "HuaweiEQ_GetDevicePropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the device");
-			*((CFStringRef*)outData) = CFSTR("ManufacturerName");
+			*((CFStringRef*)outData) = CFSTR("a137460387");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 			
@@ -2142,15 +2142,15 @@ static OSStatus	HuaweiEQ_GetDevicePropertyData(AudioServerPlugInDriverRef inDriv
 			switch(inAddress->mElement)
 			{
 				case 0:
-					*((CFStringRef*)outData) = CFSTR("MasterElementName");
+					*((CFStringRef*)outData) = CFSTR("Master");
 					break;
 				
 				case 1:
-					*((CFStringRef*)outData) = CFSTR("LeftElementName");
+					*((CFStringRef*)outData) = CFSTR("Left");
 					break;
 				
 				case 2:
-					*((CFStringRef*)outData) = CFSTR("RightElementName");
+					*((CFStringRef*)outData) = CFSTR("Right");
 					break;
 				
 				default:
@@ -2820,7 +2820,7 @@ static OSStatus	HuaweiEQ_GetStreamPropertyData(AudioServerPlugInDriverRef inDriv
 		case kAudioObjectPropertyName:
 			//	This is the human readable name of the stream
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "HuaweiEQ_GetStreamPropertyData: not enough space for the return value of kAudioObjectPropertyName for the stream");
-			*((CFStringRef*)outData) = (inObjectID == kObjectID_Stream_Input) ? CFSTR("InputStreamName") : CFSTR("OutputStreamName");
+			*((CFStringRef*)outData) = (inObjectID == kObjectID_Stream_Input) ? CFSTR("HuaweiEQ Input") : CFSTR("HuaweiEQ Output");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 

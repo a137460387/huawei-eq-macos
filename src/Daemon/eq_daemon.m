@@ -71,6 +71,9 @@ static CFDataRef OnControlMessage(CFMessagePortRef port, SInt32 msgid, CFDataRef
     if (data && CFDataGetLength(data) >= (CFIndex)sizeof(EQControlMsg)) {
         const EQControlMsg* m = (const EQControlMsg*)CFDataGetBytePtr(data);
         ApplyGains(m->gain, m->bypass);
+        // NSLog 进统一日志，无论 daemon 由谁启动都可被 Console/log show 观测。
+        NSLog(@"HuaweiEQ-daemon: applied gains[0,4,9]=%.1f,%.1f,%.1f bypass=%u",
+              m->gain[0], m->gain[4], m->gain[9], m->bypass);
     }
     return NULL;
 }
